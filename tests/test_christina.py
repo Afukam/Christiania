@@ -45,3 +45,113 @@ class TargetFileTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+class EmailTests(unittest.TestCase):
+
+    @patch.dict("os.environ", {"SENDGRID_API_KEY": "TEST_API_KEY"})
+    def test_send_email_builds_pdf_attachment(self):
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock
+
+        mock_client = Mock()
+        mock_client.send.return_value.status_code = 202
+        mock_sendgrid = Mock(SendGridAPIClient=Mock(return_value=mock_client))
+
+        mock_mail = Mock()
+        mock_attachment = Mock()
+
+        mock_helpers_mail = Mock(
+            Mail=Mock(return_value=mock_mail),
+            Attachment=Mock(return_value=mock_attachment),
+            FileContent=Mock(side_effect=lambda x: x),
+            FileName=Mock(side_effect=lambda x: x),
+            FileType=Mock(side_effect=lambda x: x),
+            Disposition=Mock(side_effect=lambda x: x),
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            report = Path(temp_dir) / "test-report.pdf"
+            report.write_bytes(b"synthetic PDF content")
+
+            with patch.dict(sys.modules, {
+                "sendgrid": mock_sendgrid,
+                "sendgrid.helpers": Mock(),
+                "sendgrid.helpers.mail": mock_helpers_mail,
+            }):
+                status = Christina.send_email(
+                    str(report), "sender@example.com", "recipient@example.com"
+                )
+
+        self.assertEqual(status, 202)
+        mock_sendgrid.SendGridAPIClient.assert_called_once_with(
+            api_key="TEST_API_KEY"
+        )
+        mock_client.send.assert_called_once_with(mock_mail)
+        mock_mail.attachment = mock_attachment
+
+class EmailTests(unittest.TestCase):
+
+    @patch.dict("os.environ", {"SENDGRID_API_KEY": "TEST_API_KEY"})
+    def test_send_email_builds_pdf_attachment(self):
+        import base64
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        mock_client = Mock()
+        mock_client.send.return_value.status_code = 202
+        mock_sendgrid = Mock(
+            SendGridAPIClient=Mock(return_value=mock_client)
+        )
+
+        mock_mail = Mock()
+        mock_helpers_mail = Mock(
+            Mail=Mock(return_value=mock_mail),
+            Attachment=Mock(),
+            FileContent=Mock(side_effect=lambda x: x),
+            FileName=Mock(side_effect=lambda x: x),
+            FileType=Mock(side_effect=lambda x: x),
+            Disposition=Mock(side_effect=lambda x: x),
+        )
+
+        content = b"synthetic PDF content"
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            report = Path(temp_dir) / "test-report.pdf"
+            report.write_bytes(content)
+
+            with patch.dict(sys.modules, {
+                "sendgrid": mock_sendgrid,
+                "sendgrid.helpers": Mock(),
+                "sendgrid.helpers.mail": mock_helpers_mail,
+            }):
+                status = Christina.send_email(
+                    str(report),
+                    "sender@example.com",
+                    "recipient@example.com"
+                )
+
+        self.assertEqual(status, 202)
+        mock_sendgrid.SendGridAPIClient.assert_called_once_with(
+            api_key="TEST_API_KEY"
+        )
+        mock_client.send.assert_called_once_with(mock_mail)
+        mock_helpers_mail.FileContent.assert_called_once_with(
+            base64.b64encode(content).decode("ascii")
+        )
+        mock_helpers_mail.FileName.assert_called_once_with(
+            "test-report.pdf"
+        )
+        mock_helpers_mail.FileType.assert_called_once_with(
+            "application/pdf"
+        )
+        mock_helpers_mail.Disposition.assert_called_once_with(
+            "attachment"
+        )
+        mock_helpers_mail.Attachment.assert_called_once()
+        self.assertIsNotNone(mock_mail.attachment)
+
+
+if __name__ == "__main__":
+    unittest.main()

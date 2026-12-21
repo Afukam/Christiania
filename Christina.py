@@ -112,17 +112,17 @@ def create_pdf(results, output_path="scan_results.pdf"):
     for result in results:
         pdf.ln(3)
         pdf.set_font("Helvetica", "B", 12)
-        pdf.multi_cell(0, 7, f"Target: {result['target']} — {result['status']}")
+        pdf.multi_cell(0, 7, f"Target: {result['target']} - {result['status']}", new_x="LMARGIN", new_y="NEXT")
         pdf.set_font("Helvetica", size=9)
         if result.get("errors"):
-            pdf.multi_cell(0, 5, "Errors: " + "; ".join(result["errors"]))
+            pdf.multi_cell(0, 5, "Errors: " + "; ".join(result["errors"]), new_x="LMARGIN", new_y="NEXT")
         if not result["open_ports"]:
-            pdf.multi_cell(0, 5, "No open ports were reported.")
+            pdf.multi_cell(0, 5, "No open ports were reported.", new_x="LMARGIN", new_y="NEXT")
         for item in result["open_ports"]:
-            detail = f"{item['protocol']}/{item['port']} — {item['service']} {item['product']} {item['version']}"
-            pdf.multi_cell(0, 5, detail.strip())
+            detail = f"{item['protocol']}/{item['port']} - {item['service']} {item['product']} {item['version']}"
+            pdf.multi_cell(0, 5, detail.strip(), new_x="LMARGIN", new_y="NEXT")
             for script in item["scripts"]:
-                pdf.multi_cell(0, 5, f"{script['id']}: {script['output'][:700]}")
+                pdf.multi_cell(0, 5, f"{script['id']}: {script['output'][:700]}", new_x="LMARGIN", new_y="NEXT")
     pdf.output(str(output_path))
     return str(output_path)
 
