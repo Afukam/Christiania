@@ -1,44 +1,61 @@
-# Christiania — Python/Nmap Vulnerability-Assessment Experiment
+# Christiania — Python/Nmap Lab Reporting
 
-Christiania is an early Python project exploring how to automate Nmap service discovery, process scan output, generate a PDF summary, and optionally email the report.
+Christiania is a Python learning project for running bounded Nmap service/version and Vulners NSE checks against explicitly authorized private lab IPs, parsing Nmap XML, and producing a PDF summary. Optional email delivery uses SendGrid.
 
-The current implementation is [Christina.py](./Christina.py). This repository is retained as a learning and code-review project; it should not be treated as a reliable vulnerability scanner.
+## Requirements
 
-## Intended workflow
+- Python 3.9+
+- Nmap installed and available on PATH
+- `pip install -r requirements.txt`
 
-1. Accept a single target or a file containing multiple targets.
-2. Run Nmap service/version detection and the Vulners NSE script.
-3. Parse scan output into target, port, service, and vulnerability fields.
-4. Generate a PDF summary.
-5. Optionally send the report using SendGrid.
+## Usage
 
-## Important source-review findings
+Scan one private lab IP:
 
-- The CSV parser expects a vulnerability column that Nmap's standard CSV output does not guarantee in the expected format.
-- The single-target path passes a tuple into the PDF function, while that function iterates as if it received a collection of result tuples; this can cause unpacking errors.
-- The target-file path uses concurrent scans without clear concurrency limits or per-target failure handling.
-- The SendGrid API key is accepted as a command-line argument, which can expose secrets in shell history or process listings.
-- The script does not sufficiently validate targets or enforce explicit authorized scope.
-- Vulnerability-script output needs structured parsing and manual verification; service discovery alone is not proof of a vulnerability.
+```bash
+python3 Christina.py --target 127.0.0.1
+```
 
-## Safe development guidance
+Scan a target file (one private IP per line; blank lines and # comments are ignored):
 
-- Test only against localhost or an isolated lab target that you own or are authorized to assess.
-- Keep API credentials in environment variables or a secret manager, never in command-line history or source code.
-- Set conservative scan scope and concurrency limits.
-- Capture Nmap exit status, stderr, and per-target errors.
-- Parse documented Nmap XML or NSE output rather than assuming a CSV field.
-- Record CVE identifiers, evidence, affected versions, and confidence before reporting a finding.
+```bash
+python3 Christina.py --target-file targets.txt --workers 2 --timeout 600
+```
 
-## Planned engineering work
+Choose a report path:
 
-1. Correct single-target result handling.
-2. Replace fragile CSV parsing with structured Nmap XML parsing.
-3. Add input validation and safe scope confirmation.
-4. Add bounded concurrency and timeout/error handling.
-5. Move SendGrid credentials out of command-line arguments.
-6. Add tests and sanitized sample output.
+```bash
+python3 Christina.py --target 192.168.10.10 --output reports/lab-scan.pdf
+```
 
-## Project status
+Optional SendGrid delivery (never pass the API key on the command line):
 
-This is a source-reviewed learning experiment, not a validated vulnerability-assessment product. The README deliberately separates intended functionality from functionality that has not been verified.
+```bash
+export SENDGRID_API_KEY="your-key"
+python3 Christina.py --target 127.0.0.1 --email-sender you@example.com --email-recipient you@example.com
+```
+
+Run tests:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## Safety and interpretation
+
+- Only private, loopback, and link-local IP addresses are accepted; hostnames and public IPs are rejected.
+- Use only systems you own or have explicit authorization to assess.
+- Concurrency is limited to 1–5 workers and scan timeouts are bounded.
+- Nmap XML is parsed structurally; the tool does not assume a vulnerability column in CSV output.
+- NSE/Vulners output is a lead for manual verification, not proof that a host is exploitable.
+- Reports can contain sensitive host/service details. Review and sanitize them before sharing.
+
+## Implementation details
+
+- Uses `subprocess.run()` with an argument list, captured output, timeout, and return-code checks.
+- Parses open ports, service metadata, and NSE script output from Nmap XML.
+- Handles individual target failures and produces a report with error details.
+- Loads SendGrid credentials from `SENDGRID_API_KEY` in the environment.
+- Keeps optional dependencies lazy so scan parsing can be tested without email configuration.
+
+This is a lab reporting exercise, not a production vulnerability scanner or a substitute for manual validation.
