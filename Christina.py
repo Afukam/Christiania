@@ -1,128 +1,177 @@
+"""Generate a bounded Nmap XML assessment report for authorized private lab IPs."""
 import argparse
-import csv
-import nmap
-from fpdf import FPDF
-import sendgrid
-from sendgrid.helpers.mail import Mail, Attachment, FileContent, FileName, FileType, Disposition
 import concurrent.futures
+import ipaddress
+import os
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
 
 
-def scan_url(url):
-    scanner = nmap.PortScanner()
-    scanner.scan(url, arguments='-sV --script vulners')
-    return scanner.csv()
+def validate_target(value: str) -> str:
+    try:
+        address = ipaddress.ip_address(value.strip())
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("targets must be IP addresses") from exc
+    if not (address.is_private or address.is_loopback or address.is_link_local):
+        raise argparse.ArgumentTypeError("only private, loopback, or link-local lab IPs are allowed")
+    return str(address)
 
 
-def scan_target(target):
-    scan_results = scan_url(target)
-    open_ports = []
-    services = []
-    vulnerabilities = []
+def parse_nmap_xml(xml_text: str, target: str) -> dict:
+    root = ET.fromstring(xml_text)
+    host = root.find("host")
+    result = {"target": target, "status": "unknown", "open_ports": [], "errors": []}
+    if host is None:
+        result["errors"].append("Nmap XML contained no host element")
+        return result
 
-    # Parse CSV scan results
-    csv_lines = scan_results.strip().split('\n')
-    reader = csv.DictReader(csv_lines)
+    status = host.find("status")
+    if status is not None:
+        result["status"] = status.get("state", "unknown")
 
-    for row in reader:
-        port = row.get('port')
-        service = row.get('service')
-        vulnerability = row.get('vulnerability')
+    ports = host.find("ports")
+    if ports is not None:
+        for port in ports.findall("port"):
+            state = port.find("state")
+            if state is None or state.get("state") != "open":
+                continue
+            service = port.find("service")
+            scripts = []
+            for script in port.findall("script"):
+                scripts.append({"id": script.get("id", ""), "output": script.get("output", "")})
+            result["open_ports"].append({
+                "protocol": port.get("protocol", ""),
+                "port": int(port.get("portid", "0")),
+                "service": service.get("name", "unknown") if service is not None else "unknown",
+                "product": service.get("product", "") if service is not None else "",
+                "version": service.get("version", "") if service is not None else "",
+                "scripts": scripts,
+            })
+    return result
 
-        if port and service:
-            open_ports.append(int(port))
-            services.append(service)
 
-        if vulnerability:
-            vulnerabilities.append(vulnerability)
+def scan_target(target: str, timeout: int = 600) -> dict:
+    executable = shutil.which("nmap")
+    if executable is None:
+        return {"target": target, "status": "error", "open_ports": [], "errors": ["Nmap not found on PATH"]}
+    command = [executable, "-sV", "-T3", "--script", "vulners", "-oX", "-", target]
+    try:
+        completed = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return {"target": target, "status": "error", "open_ports": [], "errors": [f"scan timed out after {timeout}s"]}
+    except OSError as exc:
+        return {"target": target, "status": "error", "open_ports": [], "errors": [str(exc)]}
+    if completed.returncode != 0:
+        return {"target": target, "status": "error", "open_ports": [], "errors": [
+            f"Nmap exited {completed.returncode}", completed.stderr.strip()[:1000]
+        ]}
+    try:
+        result = parse_nmap_xml(completed.stdout, target)
+    except ET.ParseError as exc:
+        return {"target": target, "status": "error", "open_ports": [], "errors": [f"invalid Nmap XML: {exc}"]}
+    return result
 
-    return target, open_ports, services, vulnerabilities
+
+def load_targets(single_target=None, target_file=None):
+    values = [single_target] if single_target else []
+    if target_file:
+        values.extend(line.strip() for line in Path(target_file).read_text(encoding="utf-8").splitlines()
+                      if line.strip() and not line.lstrip().startswith("#"))
+    if not values:
+        raise ValueError("provide --target or --target-file")
+    # Validate all targets before launching any scan.
+    return list(dict.fromkeys(validate_target(value) for value in values))
 
 
-def create_pdf(scan_results):
+def create_pdf(results, output_path="scan_results.pdf"):
+    try:
+        from fpdf import FPDF
+    except ImportError as exc:
+        raise RuntimeError("PDF output requires fpdf2: pip install fpdf2") from exc
+
     pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
-    pdf.set_font("Arial", size=12)
-    pdf.cell(0, 10, "Vulnerability Scan Results", ln=True)
-    pdf.ln(10)
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.cell(0, 10, "Authorized Lab Scan Summary", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", size=10)
+    pdf.multi_cell(0, 6, "Nmap service/script output is indicative only. Verify each potential vulnerability manually.")
+    for result in results:
+        pdf.ln(3)
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.multi_cell(0, 7, f"Target: {result['target']} — {result['status']}")
+        pdf.set_font("Helvetica", size=9)
+        if result.get("errors"):
+            pdf.multi_cell(0, 5, "Errors: " + "; ".join(result["errors"]))
+        if not result["open_ports"]:
+            pdf.multi_cell(0, 5, "No open ports were reported.")
+        for item in result["open_ports"]:
+            detail = f"{item['protocol']}/{item['port']} — {item['service']} {item['product']} {item['version']}"
+            pdf.multi_cell(0, 5, detail.strip())
+            for script in item["scripts"]:
+                pdf.multi_cell(0, 5, f"{script['id']}: {script['output'][:700]}")
+    pdf.output(str(output_path))
+    return str(output_path)
 
-    for result in scan_results:
-        target, open_ports, services, vulnerabilities, *_ = result
-        pdf.cell(0, 10, f"Target: {target}", ln=True)
-        pdf.cell(0, 10, f"Open Ports: {', '.join(map(str, open_ports))}", ln=True)
-        pdf.cell(0, 10, f"Services: {', '.join(services)}", ln=True)
-        pdf.cell(0, 10, f"Vulnerabilities: {', '.join(vulnerabilities)}", ln=True)
-        pdf.ln(10)
 
-    pdf_file = "scan_results.pdf"
-    pdf.output(pdf_file)
-    return pdf_file
-
-
-def send_email(api_key, sender, recipient, subject, body, attachment_file):
-    message = Mail(
-        from_email=sender,
-        to_emails=recipient,
-        subject=subject,
-        plain_text_content=body
+def send_email(report_path, sender, recipient, subject="Authorized lab scan report"):
+    api_key = os.environ.get("SENDGRID_API_KEY")
+    if not api_key:
+        raise RuntimeError("SENDGRID_API_KEY environment variable is not set")
+    try:
+        from sendgrid import SendGridAPIClient
+        from sendgrid.helpers.mail import Mail, Attachment, FileContent, FileName, FileType, Disposition
+    except ImportError as exc:
+        raise RuntimeError("Email requires sendgrid: pip install sendgrid") from exc
+    message = Mail(from_email=sender, to_emails=recipient, subject=subject,
+                   plain_text_content="The authorized lab scan report is attached.")
+    data = Path(report_path).read_bytes()
+    message.attachment = Attachment(
+        file_content=FileContent(__import__("base64").b64encode(data).decode("ascii")),
+        file_name=FileName(Path(report_path).name),
+        file_type=FileType("application/pdf"), disposition=Disposition("attachment")
     )
-
-    with open(attachment_file, 'rb') as f:
-        data = f.read()
-        f.close()
-
-    encoded_file = FileContent(content=data)
-    attached_file = Attachment(
-        file_content=encoded_file,
-        file_name=FileName(attachment_file),
-        file_type=FileType('application/pdf'),
-        disposition=Disposition('attachment')
-    )
-    message.attachment = attached_file
-
-    sg = sendgrid.SendGridAPIClient(api_key=api_key)
-    response = sg.send(message)
-    print(response.status_code)
+    response = SendGridAPIClient(api_key=api_key).send(message)
+    if response.status_code >= 300:
+        raise RuntimeError(f"SendGrid returned HTTP {response.status_code}")
+    return response.status_code
 
 
-def main():
-    parser = argparse.ArgumentParser(description='Vulnerability Scan Tool')
-    parser.add_argument('-t', '--target', help='IP or URL to scan')
-    parser.add_argument('-f', '--target-file', help='Path to target.txt file')
-    parser.add_argument('-k', '--sendgrid-api-key', help='SendGrid API key')
-    parser.add_argument('-s', '--sender-email', help='Sender email address')
-    parser.add_argument('-r', '--recipient-email', help='Recipient email address')
-    args = parser.parse_args()
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Bounded Nmap reporting for authorized private lab IPs")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("-t", "--target", type=validate_target)
+    group.add_argument("-f", "--target-file")
+    parser.add_argument("-o", "--output", default="scan_results.pdf")
+    parser.add_argument("--workers", type=int, choices=range(1, 6), default=2)
+    parser.add_argument("--timeout", type=int, choices=range(30, 1801), default=600)
+    parser.add_argument("--email-sender")
+    parser.add_argument("--email-recipient")
+    args = parser.parse_args(argv)
 
-    if args.target:
-        target = args.target
-        scan_results = scan_target(target)
-        pdf_file = create_pdf(scan_results)
+    if bool(args.email_sender) != bool(args.email_recipient):
+        parser.error("--email-sender and --email-recipient must be supplied together")
+    try:
+        targets = load_targets(args.target, args.target_file)
+    except (OSError, ValueError, argparse.ArgumentTypeError) as exc:
+        parser.error(str(exc))
 
-        if args.sendgrid_api_key and args.sender_email and args.recipient_email:
-            send_email(args.sendgrid_api_key, args.sender_email, args.recipient_email, 'Vulnerability Scan Results',
-                       'Please find the scan results attached.', pdf_file)
-        else:
-            print("Email functionality skipped. Email arguments are missing.")
-
-    elif args.target_file:
-        target_file = args.target_file
-        with open(target_file, 'r') as file:
-            targets = file.read().splitlines()
-
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            scan_results = list(executor.map(scan_target, targets))
-            pdf_file = create_pdf(scan_results)
-
-
-            if args.sendgrid_api_key and args.sender_email and args.recipient_email:
-                send_email(args.sendgrid_api_key, args.sender_email, args.recipient_email, 'Vulnerability Scan Results',
-                           'Please find the scan results attached.', pdf_file)
-            else:
-                print("Email functionality skipped. Email arguments are missing.")
-
-    else:
-        parser.print_help()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+        futures = [pool.submit(scan_target, target, args.timeout) for target in targets]
+        results = [future.result() for future in futures]
+    report = create_pdf(results, args.output)
+    print(f"Report written to {report}")
+    for result in results:
+        print(f"{result['target']}: {result['status']}; {len(result['open_ports'])} open port(s)")
+        for error in result.get("errors", []):
+            print(f"  error: {error}", file=sys.stderr)
+    if args.email_sender:
+        print(f"SendGrid HTTP status: {send_email(report, args.email_sender, args.email_recipient)}")
+    return 1 if any(item["status"] == "error" for item in results) else 0
 
 
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    raise SystemExit(main())
