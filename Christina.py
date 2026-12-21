@@ -10,6 +10,16 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 
+def validate_timeout(value: str) -> int:
+    try:
+        timeout = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("timeout must be an integer") from exc
+    if not 30 <= timeout <= 1800:
+        raise argparse.ArgumentTypeError("timeout must be between 30 and 1800 seconds")
+    return timeout
+
+
 def validate_target(value: str) -> str:
     try:
         address = ipaddress.ip_address(value.strip())
@@ -147,7 +157,10 @@ def main(argv=None):
     group.add_argument("-f", "--target-file")
     parser.add_argument("-o", "--output", default="scan_results.pdf")
     parser.add_argument("--workers", type=int, choices=range(1, 6), default=2)
-    parser.add_argument("--timeout", type=int, choices=range(30, 1801), default=600)
+    parser.add_argument(
+        "--timeout", type=validate_timeout, default=600,
+        metavar="SECONDS", help="Scan timeout in seconds (30–1800; default: 600)"
+    )
     parser.add_argument("--email-sender")
     parser.add_argument("--email-recipient")
     args = parser.parse_args(argv)
